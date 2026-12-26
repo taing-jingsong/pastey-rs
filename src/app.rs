@@ -1,7 +1,8 @@
 //! Menu bar item and history window.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
@@ -13,17 +14,27 @@ use objc2_app_kit::*;
 use objc2_foundation::*;
 
 use crate::clipboard::{Clipboard, Copied, Rules};
+use crate::ocr;
 use crate::prefs::Prefs;
 use crate::preview::Preview;
-use crate::row::{ClipCell, RowView, icon_button, rect};
+use crate::row::{ClipCell, RowView, icon_button, rect, symbol};
 use crate::settings::{self, Settings, is_dev};
-use crate::store::{Clip, Kind, Store};
+use crate::store::{Clip, Filter, Kind, Store};
 use crate::system::{self, Hotkey};
 
 const PAGE: u32 = 200;
 const POLL_SECONDS: f64 = 0.4;
 const HOVER_SECONDS: f64 = 2.0;
 const FOLLOW_SECONDS: f64 = 0.15;
+/// Menu title and clip type.
+const KINDS: [(&str, Option<&str>); 4] = [
+    ("All Types", None),
+    ("Text", Some("text")),
+    ("Images", Some("image")),
+    ("Files", Some("files")),
+];
+const FILTER_OFF: &str = "line.3.horizontal.decrease.circle";
+const FILTER_ON: &str = "line.3.horizontal.decrease.circle.fill";
 const TOP_BAR: f64 = 46.0;
 /// Key codes of 1 to 9 on the main keyboard, whatever the layout prints on them.
 const DIGIT_KEYS: [u16; 9] = [18, 19, 20, 21, 23, 22, 26, 28, 25];
@@ -52,7 +63,7 @@ define_class!(
                 && let Some(row) = DIGIT_KEYS.iter().position(|k| *k == event.keyCode())
                 && let Some(app) = self.app()
             {
-                app.choose(row);
+                app.choose(row, false);
                 true
             } else {
                 unsafe { msg_send![super(self), performKeyEquivalent: event] }
@@ -114,6 +125,7 @@ struct Ui {
     search: Retained<NSSearchField>,
     table: Retained<NSTableView>,
     empty: Retained<NSTextField>,
+    filter: Retained<NSButton>,
     preview: Preview,
 }
 
@@ -122,6 +134,12 @@ pub struct Ivars {
     clipboard: RefCell<Clipboard>,
     defaults: Retained<NSUserDefaults>,
     settings: RefCell<Settings>,
+    /// Type and app to show. The query in it is unused: the search field has it.
+    filter: RefCell<Filter>,
+    /// Bundle IDs in the filter menu, by item tag.
+    filter_apps: RefCell<Vec<String>>,
+    /// Tells the image reader that there is a new image.
+    new_image: OnceCell<Sender<()>>,
     /// The rows on screen: the first part of the history that matches the search.
     clips: RefCell<Vec<Clip>>,
     /// Whether the history has more matches than `clips`.
@@ -232,7 +250,7 @@ define_class!(
         #[unsafe(method(loadMore))]
         fn load_more(&self) {
             let loaded = self.ivars().clips.borrow().len() as u32;
-            let more = self.ivars().store.borrow().list(&self.query(), PAGE, loaded);
+            let more = self.ivars().store.borrow().list(&self.filter(), PAGE, loaded);
             let Some(more) = report(more) else { return };
             self.ivars().more.set(more.len() == PAGE as usize);
             self.ivars().clips.borrow_mut().extend(more);
@@ -289,8 +307,36 @@ define_class!(
         #[unsafe(method(rowClicked:))]
         fn row_clicked(&self, _sender: Option<&AnyObject>) {
             if let Ok(row) = usize::try_from(self.ui().table.clickedRow()) {
-                self.choose(row);
+                self.choose(row, self.shift_is_down());
             }
+        }
+
+        #[unsafe(method(copyPlain:))]
+        fn copy_plain(&self, _sender: Option<&AnyObject>) {
+            if let Ok(row) = usize::try_from(self.ui().table.clickedRow()) {
+                self.choose(row, true);
+            }
+        }
+
+        #[unsafe(method(openFilters:))]
+        fn open_filters(&self, sender: &NSButton) {
+            let menu = self.filter_menu();
+            let below = NSPoint::new(0.0, sender.bounds().size.height + 4.0);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(sender));
+        }
+
+        #[unsafe(method(filterKind:))]
+        fn filter_kind(&self, item: &NSMenuItem) {
+            let kind = KINDS.get(item.tag() as usize).and_then(|k| k.1);
+            self.set_filter(Filter { kind, ..self.filter() });
+        }
+
+        /// Tag 0 is "All Apps".
+        #[unsafe(method(filterApp:))]
+        fn filter_app(&self, item: &NSMenuItem) {
+            let index = (item.tag() as usize).checked_sub(1);
+            let app = index.and_then(|i| self.ivars().filter_apps.borrow().get(i).cloned());
+            self.set_filter(Filter { app, ..self.filter() });
         }
 
         #[unsafe(method(pinRow:))]
@@ -333,7 +379,7 @@ define_class!(
             let shown = self.ui().preview.shown();
             let row = self.ivars().clips.borrow().iter().position(|c| Some(c.id) == shown);
             if let Some(row) = row {
-                self.choose(row);
+                self.choose(row, self.shift_is_down());
             }
         }
 
@@ -394,6 +440,9 @@ impl App {
             clipboard: RefCell::new(Clipboard::new(pasteboard)),
             settings: RefCell::new(Settings::load(&defaults)),
             defaults,
+            filter: RefCell::default(),
+            filter_apps: RefCell::default(),
+            new_image: OnceCell::new(),
             clips: RefCell::default(),
             more: Cell::new(false),
             hidden_at: Cell::new(None),
@@ -448,6 +497,8 @@ impl App {
         let _ = self.ivars().hotkey.set(hotkey);
 
         self.prune();
+        let dir = self.ivars().store.borrow().dir().to_owned();
+        let _ = self.ivars().new_image.set(ocr::start(dir));
         // SAFETY: `poll:` takes the timer as its only argument.
         let timer = unsafe {
             NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
@@ -484,26 +535,32 @@ impl App {
         use NSAutoresizingMaskOptions as Resize;
         let top = height - TOP_BAR;
         let search = NSSearchField::new(mtm);
-        search.setFrame(rect(12.0, top + 9.0, width - 24.0 - 64.0, 28.0));
+        search.setFrame(rect(12.0, top + 9.0, width - 24.0 - 96.0, 28.0));
         search.setAutoresizingMask(Resize::ViewWidthSizable | Resize::ViewMinYMargin);
         search.setPlaceholderString(Some(ns_string!("Search clipboard…")));
         search.setFocusRingType(NSFocusRingType::None);
         unsafe { search.setDelegate(Some(ProtocolObject::from_ref(self))) };
         content.addSubview(&search);
-        for (x, symbol, label, action) in [
-            (width - 70.0, "trash", "Clear history", sel!(clearHistory:)),
-            (
-                width - 38.0,
-                "gearshape",
-                "Preferences",
-                sel!(openPreferences:),
-            ),
-        ] {
+        let button = |x: f64, symbol: &str, label: &str, action: Sel| {
             let button = icon_button(symbol, label, self, action, mtm);
             button.setFrame(rect(x, top + 10.0, 26.0, 26.0));
             button.setAutoresizingMask(Resize::ViewMinXMargin | Resize::ViewMinYMargin);
             content.addSubview(&button);
-        }
+            button
+        };
+        let filter = button(
+            width - 102.0,
+            FILTER_OFF,
+            "Filter by type or app",
+            sel!(openFilters:),
+        );
+        button(width - 70.0, "trash", "Clear history", sel!(clearHistory:));
+        button(
+            width - 38.0,
+            "gearshape",
+            "Preferences",
+            sel!(openPreferences:),
+        );
 
         let table = NSTableView::new(mtm);
         let column =
@@ -565,6 +622,7 @@ impl App {
             search,
             table,
             empty,
+            filter,
             preview,
         }
     }
@@ -572,6 +630,7 @@ impl App {
     fn row_menu(&self) -> Retained<NSMenu> {
         self.menu(&[
             Some(("Copy", sel!(rowClicked:), "")),
+            Some(("Copy as Plain Text", sel!(copyPlain:), "")),
             Some(("Show or Hide Preview", sel!(previewRow:), "")),
             Some(("Pin or Unpin", sel!(pinRow:), "")),
             None,
@@ -670,18 +729,14 @@ impl App {
         let Some(copied) = ivars.clipboard.borrow_mut().poll(&rules, front.as_deref()) else {
             return;
         };
-        let saved = match copied {
-            Copied::Text(text) => ivars.store.borrow_mut().add_text(&text, now()),
-            Copied::Image {
-                data,
-                ext,
-                hash_input,
-            } => ivars
-                .store
-                .borrow_mut()
-                .add_image(&data, ext, &hash_input, now()),
-        };
+        let saved = ivars
+            .store
+            .borrow_mut()
+            .add(&copied, front.as_deref(), now());
         if report(saved).is_some() {
+            if let (Copied::Image { .. }, Some(reader)) = (&copied, ivars.new_image.get()) {
+                let _ = reader.send(());
+            }
             self.prune();
             if self.is_visible() {
                 self.reload();
@@ -700,8 +755,64 @@ impl App {
         );
     }
 
-    fn query(&self) -> String {
-        self.ui().search.stringValue().to_string()
+    fn filter(&self) -> Filter {
+        Filter {
+            query: self.ui().search.stringValue().to_string(),
+            ..self.ivars().filter.borrow().clone()
+        }
+    }
+
+    /// Shows only the clips of a type or app. The query in `filter` is ignored.
+    pub fn set_filter(&self, filter: Filter) {
+        let (name, tint) = if filter.kind.is_none() && filter.app.is_none() {
+            (FILTER_OFF, None)
+        } else {
+            (FILTER_ON, Some(NSColor::controlAccentColor()))
+        };
+        let button = &self.ui().filter;
+        button.setImage(Some(&symbol(name, "Filter by type or app")));
+        button.setContentTintColor(tint.as_deref());
+        self.ivars().filter.replace(filter);
+        self.load(PAGE, None);
+    }
+
+    fn filter_menu(&self) -> Retained<NSMenu> {
+        let filter = self.filter();
+        let apps = report(self.ivars().store.borrow().apps()).unwrap_or_default();
+        let menu = NSMenu::new(self.mtm());
+        let add = |title: &str, action: Sel, tag: usize, on: bool| {
+            // SAFETY: both filter actions take the menu item as their only argument.
+            unsafe {
+                let title = NSString::from_str(title);
+                let item = menu.addItemWithTitle_action_keyEquivalent(
+                    &title,
+                    Some(action),
+                    ns_string!(""),
+                );
+                item.setTarget(Some(self));
+                item.setTag(tag as isize);
+                item.setState(if on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+            }
+        };
+        for (i, (title, kind)) in KINDS.iter().enumerate() {
+            add(title, sel!(filterKind:), i, filter.kind == *kind);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
+        add("All Apps", sel!(filterApp:), 0, filter.app.is_none());
+        for (i, app) in apps.iter().enumerate() {
+            add(
+                &app_name(app),
+                sel!(filterApp:),
+                i + 1,
+                filter.app.as_ref() == Some(app),
+            );
+        }
+        self.ivars().filter_apps.replace(apps);
+        menu
     }
 
     pub fn search(&self, query: &str) {
@@ -712,7 +823,7 @@ impl App {
     /// Reads the first `limit` matches and selects the clip `keep`, or else the first one.
     fn load(&self, limit: u32, keep: Option<i64>) {
         let (ivars, ui) = (self.ivars(), self.ui());
-        let clips = ivars.store.borrow().list(&self.query(), limit, 0);
+        let clips = ivars.store.borrow().list(&self.filter(), limit, 0);
         let Some(clips) = report(clips) else { return };
         let row = clips.iter().position(|c| Some(c.id) == keep).unwrap_or(0);
         ui.empty.setHidden(!clips.is_empty());
@@ -723,7 +834,7 @@ impl App {
                         "Pastey may not read the clipboard. Allow it in System Settings, \
                      under Privacy & Security, Paste from Other Apps."
                     )
-                } else if self.query().trim().is_empty() {
+                } else if self.filter() == Filter::default() {
                     ns_string!("Clipboard history is empty")
                 } else {
                     ns_string!("No matching clipboard history")
@@ -798,19 +909,33 @@ impl App {
     }
 
     /// Copies the clip in `row`, closes the window and pastes if that is turned on.
-    pub fn choose(&self, row: usize) {
+    /// `plain` drops formatting, and gives the paths of files or the words in an image.
+    pub fn choose(&self, row: usize, plain: bool) {
         let ivars = self.ivars();
         let Some(clip) = ivars.clips.borrow().get(row).cloned() else {
             return;
         };
         let written = match &clip.kind {
-            Kind::Text => ivars
-                .clipboard
-                .borrow_mut()
-                .write_text(&self.full_text(&clip)),
-            Kind::Image(path) => {
+            Kind::Image(path) if !plain => {
                 let result = ivars.clipboard.borrow_mut().write_image(path);
                 report(result.map_err(Into::into)).unwrap_or(false)
+            }
+            Kind::Files if !plain => ivars
+                .clipboard
+                .borrow_mut()
+                .write_files(self.full_text(&clip).lines()),
+            Kind::Text if !plain => {
+                let formats = report(ivars.store.borrow().formats(clip.id)).unwrap_or_default();
+                ivars
+                    .clipboard
+                    .borrow_mut()
+                    .write_text(&self.full_text(&clip), &formats)
+            }
+            _ => {
+                let text = report(ivars.store.borrow().text(clip.id))
+                    .flatten()
+                    .unwrap_or_default();
+                !text.is_empty() && ivars.clipboard.borrow_mut().write_text(&text, &[])
             }
         };
         if !written {
@@ -827,6 +952,29 @@ impl App {
                 f64::from(settings.auto_paste_delay_ms) / 1000.0,
             );
         }
+    }
+
+    fn shift_is_down(&self) -> bool {
+        NSApplication::sharedApplication(self.mtm())
+            .currentEvent()
+            .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift))
+    }
+
+    /// Saves the whole history to a file.
+    pub fn export(&self, file: &Path) -> crate::store::Result<()> {
+        self.ivars().store.borrow().export(file)
+    }
+
+    /// Adds the clips of an exported file. Returns how many are new, within the limits set in
+    /// Preferences.
+    pub fn import(&self, file: &Path) -> crate::store::Result<u32> {
+        let before = self.ivars().store.borrow().count()?;
+        self.ivars().store.borrow_mut().import(file)?;
+        self.prune();
+        if let Some(reader) = self.ivars().new_image.get() {
+            let _ = reader.send(());
+        }
+        Ok(self.ivars().store.borrow().count()?.saturating_sub(before))
     }
 
     fn full_text(&self, clip: &Clip) -> String {
@@ -898,7 +1046,7 @@ impl App {
             self.move_selection(-1);
         } else if command == sel!(insertNewline:) {
             if let Some(row) = self.selected_row() {
-                self.choose(row);
+                self.choose(row, self.shift_is_down());
             }
         } else if command == sel!(cancelOperation:) {
             self.escape();
@@ -939,7 +1087,8 @@ impl App {
         if app.isHidden() {
             app.unhideWithoutActivation();
         }
-        self.search("");
+        ui.search.setStringValue(ns_string!(""));
+        self.set_filter(Filter::default());
         ui.panel.setFrame_display(self.place(), true);
         ui.panel.makeKeyAndOrderFront(None);
         ui.panel.makeFirstResponder(Some(&ui.search));
@@ -1061,6 +1210,14 @@ impl App {
             NSObject::cancelPreviousPerformRequestsWithTarget_selector_object(self, action, None);
         }
     }
+}
+
+/// The name of an installed app, or else its bundle ID.
+pub fn app_name(bundle_id: &str) -> String {
+    NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
+        .and_then(|url| url.URLByDeletingPathExtension()?.lastPathComponent())
+        .map_or_else(|| bundle_id.to_owned(), |name| name.to_string())
 }
 
 fn contains(r: NSRect, x: f64, y: f64) -> bool {

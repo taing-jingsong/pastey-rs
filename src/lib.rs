@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod color;
+mod ocr;
 pub mod prefs;
 mod preview;
 mod row;

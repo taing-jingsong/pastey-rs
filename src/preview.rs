@@ -8,12 +8,12 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions as Resize, NSButton, NSColor, NSFont, NSImage, NSImageScaling,
-    NSImageView, NSScrollView, NSStandardKeyBindingResponding, NSTextField, NSTextView, NSView,
-    NSWindow, NSWindowOrderingMode,
+    NSImageView, NSLineBreakMode, NSScrollView, NSStandardKeyBindingResponding, NSTextField,
+    NSTextView, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSRect, NSSize, NSString};
 
-use crate::app::{Panel, make_panel, screen_area};
+use crate::app::{Panel, app_name, make_panel, screen_area};
 use crate::row::{age, icon_button, rect, symbol};
 use crate::store::{Clip, Kind};
 
@@ -44,6 +44,7 @@ impl Preview {
         title.setFrame(rect(14.0, top + 11.0, WIDTH - 110.0, 17.0));
         title.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         title.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        title.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         title.setAutoresizingMask(Resize::ViewMinYMargin);
         content.addSubview(&title);
 
@@ -113,13 +114,17 @@ impl Preview {
 
         if self.loaded.replace(Some(clip.id)) != Some(clip.id) {
             let details = match &clip.kind {
-                Kind::Text => self.fill_text(&load()),
+                Kind::Text | Kind::Files => self.fill_text(&load()),
                 Kind::Image(path) => self.fill_image(path),
             };
-            let title = format!("{details} · {}", age(clip.created_at, now));
+            let mut title = format!("{details} · {}", age(clip.created_at, now));
+            if let Some(app) = &clip.app {
+                title = format!("{title} · {}", app_name(app));
+            }
             self.title.setStringValue(&NSString::from_str(&title));
-            self.scroll.setHidden(clip.kind != Kind::Text);
-            self.image.setHidden(clip.kind == Kind::Text);
+            let is_image = matches!(clip.kind, Kind::Image(_));
+            self.scroll.setHidden(is_image);
+            self.image.setHidden(!is_image);
         }
 
         self.panel

@@ -1,10 +1,12 @@
 use std::path::Path;
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::sel;
-use objc2_app_kit::{NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardTypeString};
-use objc2_foundation::{NSData, NSDataBase64EncodingOptions, NSString};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardAccessBehavior, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+};
+use objc2_foundation::{NSArray, NSData, NSDataBase64EncodingOptions, NSString, NSURL};
 
 /// Set by password managers and other apps that do not want a copy recorded.
 const PRIVATE_TYPES: [&str; 3] = [
@@ -14,7 +16,7 @@ const PRIVATE_TYPES: [&str; 3] = [
 ];
 
 /// Pasteboard type and file extension, in order of preference.
-const IMAGE_TYPES: [(&str, &str); 6] = [
+pub const IMAGE_TYPES: [(&str, &str); 6] = [
     ("public.jpeg", "jpg"),
     ("public.png", "png"),
     ("public.heic", "heic"),
@@ -22,6 +24,11 @@ const IMAGE_TYPES: [(&str, &str); 6] = [
     ("org.webmproject.webp", "webp"),
     ("public.tiff", "tiff"),
 ];
+
+/// Formatting saved next to the plain text.
+pub const FORMATS: [&str; 2] = ["public.rtf", "public.html"];
+
+const FINDER: &str = "com.apple.finder";
 
 pub struct Rules {
     pub capture_images: bool,
@@ -32,7 +39,13 @@ pub struct Rules {
 
 #[derive(Debug, PartialEq)]
 pub enum Copied {
-    Text(String),
+    Text {
+        text: String,
+        /// Pasteboard type and contents, for the types in [`FORMATS`].
+        formats: Vec<(String, Vec<u8>)>,
+    },
+    /// Absolute paths.
+    Files(Vec<String>),
     Image {
         data: Vec<u8>,
         ext: &'static str,
@@ -53,14 +66,6 @@ impl Clipboard {
         Self {
             pasteboard,
             last_change,
-        }
-    }
-
-    /// Like `new`, but the first poll also reports what is already there.
-    pub fn from_start(pasteboard: Retained<NSPasteboard>) -> Self {
-        Self {
-            pasteboard,
-            last_change: -1,
         }
     }
 
@@ -97,18 +102,42 @@ impl Clipboard {
             return None;
         }
 
+        let data = |uti: &str| self.pasteboard.dataForType(&NSString::from_str(uti));
+
+        // Finder also offers a picture of the file's icon. Other apps that offer a file and a
+        // picture mean the picture: the file is often temporary.
+        let has_image = || {
+            types
+                .iter()
+                .any(|t| IMAGE_TYPES.iter().any(|(uti, _)| t.to_string() == *uti))
+        };
+        if (front_app == Some(FINDER) || !has_image())
+            && let Some(paths) = self.files()
+        {
+            return Some(Copied::Files(paths));
+        }
+
         let text = self
             .pasteboard
             .stringForType(unsafe { NSPasteboardTypeString });
         if let Some(text) = text.filter(|t| !t.is_empty()) {
-            return Some(Copied::Text(text.to_string()));
+            let formats = FORMATS
+                .iter()
+                .filter_map(|uti| Some((uti.to_string(), data(uti)?.to_vec())))
+                // Text with pictures in it can be huge; it then stays plain.
+                .filter(|(_, data)| data.len() <= rules.max_image_bytes)
+                .collect();
+            return Some(Copied::Text {
+                text: text.to_string(),
+                formats,
+            });
         }
         if !rules.capture_images {
             return None;
         }
-        let (data, ext) = IMAGE_TYPES.iter().find_map(|(uti, ext)| {
-            Some((self.pasteboard.dataForType(&NSString::from_str(uti))?, *ext))
-        })?;
+        let (data, ext) = IMAGE_TYPES
+            .iter()
+            .find_map(|(uti, ext)| Some((data(uti)?, *ext)))?;
         if data.is_empty() || data.len() > rules.max_image_bytes {
             return None;
         }
@@ -120,11 +149,52 @@ impl Clipboard {
         })
     }
 
-    pub fn write_text(&mut self, text: &str) -> bool {
+    /// The copied files, or `None` if anything else was copied.
+    fn files(&self) -> Option<Vec<String>> {
+        let items = self.pasteboard.pasteboardItems()?;
+        let paths: Option<Vec<String>> = items
+            .iter()
+            .map(|item| {
+                let url = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+                let path = NSURL::URLWithString(&url)?
+                    .filePathURL()?
+                    .path()?
+                    .to_string();
+                // Paths are stored one per line.
+                (!path.contains('\n')).then_some(path)
+            })
+            .collect();
+        paths.filter(|p| !p.is_empty())
+    }
+
+    pub fn write_text(&mut self, text: &str, formats: &[(String, Vec<u8>)]) -> bool {
+        self.pasteboard.clearContents();
+        let mut ok = self
+            .pasteboard
+            .setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+        for (uti, data) in formats {
+            let data = NSData::with_bytes(data);
+            ok &= self
+                .pasteboard
+                .setData_forType(Some(&data), &NSString::from_str(uti));
+        }
+        self.ignore_own_write();
+        ok
+    }
+
+    /// Copies the files that still exist. False, with the clipboard untouched, if none do.
+    pub fn write_files<'a>(&mut self, paths: impl Iterator<Item = &'a str>) -> bool {
+        let urls: Vec<_> = paths
+            .filter(|p| Path::new(p).exists())
+            .map(|p| ProtocolObject::from_retained(NSURL::fileURLWithPath(&NSString::from_str(p))))
+            .collect();
+        if urls.is_empty() {
+            return false;
+        }
         self.pasteboard.clearContents();
         let ok = self
             .pasteboard
-            .setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+            .writeObjects(&NSArray::from_retained_slice(&urls));
         self.ignore_own_write();
         ok
     }
@@ -175,6 +245,13 @@ mod tests {
         );
     }
 
+    fn plain(text: &str) -> Copied {
+        Copied::Text {
+            text: text.into(),
+            formats: vec![],
+        }
+    }
+
     const TEXT: &str = "public.utf8-plain-text";
 
     #[test]
@@ -182,10 +259,7 @@ mod tests {
         let (pasteboard, mut clipboard, rules) = setup();
         assert_eq!(clipboard.poll(&rules, None), None);
         copy(&pasteboard, TEXT, "héllo".as_bytes());
-        assert_eq!(
-            clipboard.poll(&rules, Some("com.ok")),
-            Some(Copied::Text("héllo".into()))
-        );
+        assert_eq!(clipboard.poll(&rules, Some("com.ok")), Some(plain("héllo")));
         assert_eq!(clipboard.poll(&rules, None), None);
     }
 
@@ -224,7 +298,7 @@ mod tests {
     #[test]
     fn own_writes_are_not_reported() {
         let (pasteboard, mut clipboard, rules) = setup();
-        assert!(clipboard.write_text("mine"));
+        assert!(clipboard.write_text("mine", &[]));
         assert_eq!(clipboard.poll(&rules, None), None);
 
         assert!(
@@ -236,5 +310,54 @@ mod tests {
             .stringForType(unsafe { NSPasteboardTypeString })
             .unwrap();
         assert_eq!(text.to_string(), "mine");
+    }
+
+    #[test]
+    fn formatting_survives_a_round_trip() {
+        let (pasteboard, mut clipboard, rules) = setup();
+        let formats = vec![("public.rtf".to_string(), b"{rtf}".to_vec())];
+        assert!(clipboard.write_text("bold", &formats));
+        let mut other = Clipboard {
+            pasteboard: pasteboard.clone(),
+            last_change: -1,
+        };
+        let text = "bold".to_string();
+        assert_eq!(
+            other.poll(&rules, None),
+            Some(Copied::Text { text, formats })
+        );
+
+        // Formatting over the size limit is dropped, not the text.
+        clipboard.write_text("bold", &[("public.html".into(), vec![b'x'; 11])]);
+        assert_eq!(other.poll(&rules, None), Some(plain("bold")));
+    }
+
+    #[test]
+    fn files_survive_a_round_trip() {
+        let (pasteboard, mut clipboard, rules) = setup();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let paths = ["/bin/ls", &exe, "/gone"];
+        assert!(clipboard.write_files(paths.into_iter()));
+        let mut other = Clipboard {
+            pasteboard: pasteboard.clone(),
+            last_change: -1,
+        };
+        let files = Copied::Files(vec!["/bin/ls".into(), exe]);
+        assert_eq!(other.poll(&rules, None).as_ref(), Some(&files));
+        assert!(!clipboard.write_files(["/gone"].into_iter()));
+
+        // With a picture on offer, only Finder means the file.
+        pasteboard.setData_forType(
+            Some(&NSData::with_bytes(b"icon")),
+            &NSString::from_str("public.png"),
+        );
+        other.last_change = -1;
+        assert_eq!(other.poll(&rules, Some(FINDER)), Some(files));
+        other.last_change = -1;
+        assert!(!matches!(other.poll(&rules, None), Some(Copied::Files(_))));
     }
 }

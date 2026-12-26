@@ -5,13 +5,14 @@
 
 use std::path::Path;
 
+use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::*;
-use objc2_foundation::{NSData, NSDictionary, NSString, NSUserDefaults};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL, NSUserDefaults};
 use pastey::app::App;
 use pastey::prefs::Prefs;
 use pastey::settings;
-use pastey::store::Store;
+use pastey::store::{Filter, Store};
 
 fn main() {
     let mtm = MainThreadMarker::new().unwrap();
@@ -47,7 +48,7 @@ fn main() {
     // An empty list must not crash on any key.
     app.search("");
     app.move_selection(1);
-    app.choose(0);
+    app.choose(0, false);
     assert_eq!(selected(), None);
 
     for i in 0..450 {
@@ -67,7 +68,7 @@ fn main() {
         "a new clip does not move the selection"
     );
 
-    app.choose(app.selected_row().unwrap());
+    app.choose(app.selected_row().unwrap(), false);
     assert_eq!(pasted().as_deref(), Some("clip 447"));
     app.poll();
     app.search("");
@@ -78,19 +79,60 @@ fn main() {
     );
 
     app.search("clip 1");
-    app.choose(8);
+    app.choose(8, false);
     assert_eq!(
         pasted().as_deref(),
         Some("clip 191"),
         "quick paste follows the search"
     );
     app.search("no such clip");
-    app.choose(0);
+    app.choose(0, false);
     assert_eq!(
         pasted().as_deref(),
         Some("clip 191"),
         "no match leaves the clipboard alone"
     );
+
+    let html = NSString::from_str("public.html");
+    pasteboard.clearContents();
+    pasteboard.setString_forType(&NSString::from_str("rich"), unsafe {
+        NSPasteboardTypeString
+    });
+    pasteboard.setString_forType(&NSString::from_str("<b>rich</b>"), &html);
+    app.poll();
+    app.search("rich");
+    app.choose(0, false);
+    assert_eq!(
+        pasteboard.stringForType(&html).unwrap().to_string(),
+        "<b>rich</b>"
+    );
+    app.choose(0, true);
+    assert_eq!(pasted().as_deref(), Some("rich"));
+    assert!(
+        pasteboard.stringForType(&html).is_none(),
+        "plain drops the formatting"
+    );
+
+    pasteboard.clearContents();
+    let url = NSURL::fileURLWithPath(&NSString::from_str("/bin/ls"));
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&[
+        ProtocolObject::from_retained(url),
+    ]));
+    app.poll();
+    app.search("");
+    app.set_filter(Filter {
+        kind: Some("files"),
+        ..Filter::default()
+    });
+    assert_eq!(selected().as_deref(), Some("ls"));
+    app.choose(0, true);
+    assert_eq!(pasted().as_deref(), Some("/bin/ls"));
+    app.set_filter(Filter {
+        kind: Some("image"),
+        ..Filter::default()
+    });
+    assert_eq!(selected(), None);
+    app.set_filter(Filter::default());
 
     settings::set_number(&defaults, settings::MAX_ITEMS, 10);
     app.settings_changed();

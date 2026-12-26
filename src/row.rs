@@ -181,10 +181,11 @@ impl ClipCell {
 
         let swatch = match clip.kind {
             Kind::Text => color::parse(&clip.preview),
-            Kind::Image(_) => None,
+            Kind::Image(_) | Kind::Files => None,
         };
         let icon = match (&clip.kind, swatch) {
             (Kind::Image(_), _) => Some(symbol("photo", "Image")),
+            (Kind::Files, _) => Some(symbol("doc", "File")),
             (Kind::Text, Some(_)) => Some(symbol("square.fill", "Colour")),
             (Kind::Text, None) => None,
         };
@@ -199,15 +200,14 @@ impl ClipCell {
         });
         parts.icon.setContentTintColor(tint.as_deref());
 
-        let text = match clip.kind {
-            Kind::Image(_) => "Image".into(),
-            Kind::Text if lines == 1 => clip
-                .preview
+        let text = if lines == 1 {
+            clip.preview
                 .split_whitespace()
                 .collect::<Vec<_>>()
-                .join(" "),
+                .join(" ")
+        } else {
             // Leading blank lines would show as an empty row.
-            Kind::Text => clip.preview.trim_start().to_owned(),
+            clip.preview.trim_start().to_owned()
         };
         parts.text.setStringValue(&NSString::from_str(&text));
         parts.text.setMaximumNumberOfLines(lines as isize);

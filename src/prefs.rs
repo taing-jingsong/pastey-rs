@@ -1,6 +1,7 @@
 //! Preferences window. Every change is saved and applied at once.
 
 use std::cell::{OnceCell, RefCell};
+use std::path::Path;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -129,6 +130,35 @@ define_class!(
         #[unsafe(method(clearHistory:))]
         fn clear_history(&self, _sender: Option<&AnyObject>) {
             self.ivars().app.ask_to_clear();
+        }
+
+        #[unsafe(method(exportHistory:))]
+        fn export_history(&self, _sender: Option<&AnyObject>) {
+            let panel = NSSavePanel::savePanel(self.mtm());
+            panel.setNameFieldStringValue(ns_string!("Clipboard History.pastey"));
+            panel.setMessage(Some(ns_string!("The file is not encrypted and holds everything you copied.")));
+            if panel.runModal() == NSModalResponseOK
+                && let Some(path) = panel.URL().and_then(|url| url.path())
+                && let Err(error) = self.ivars().app.export(Path::new(&path.to_string()))
+            {
+                self.alert("Could not export the history", &error.to_string());
+            }
+        }
+
+        #[unsafe(method(importHistory:))]
+        fn import_history(&self, _sender: Option<&AnyObject>) {
+            let panel = NSOpenPanel::openPanel(self.mtm());
+            if panel.runModal() != NSModalResponseOK {
+                return;
+            }
+            let Some(path) = panel.URL().and_then(|url| url.path()) else { return };
+            match self.ivars().app.import(Path::new(&path.to_string())) {
+                Ok(added) => self.alert(
+                    &format!("{added} clips added"),
+                    "Clips you already had, or beyond the limits set above, are left out.",
+                ),
+                Err(error) => self.alert("Could not import the file", &error.to_string()),
+            }
         }
 
         #[unsafe(method(addApp:))]
@@ -369,6 +399,12 @@ impl Prefs {
                     self.button("Clear History…", sel!(clearHistory:)),
                     "",
                 ),
+                (
+                    "Backup:",
+                    self.button("Export…", sel!(exportHistory:)),
+                    "One file with all clips and images, not encrypted.",
+                ),
+                ("", self.button("Import…", sel!(importHistory:)), ""),
             ],
         );
         add(
