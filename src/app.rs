@@ -421,6 +421,16 @@ define_class!(
             self.ivars().prefs.replace(Some(prefs));
         }
 
+        #[unsafe(method(exportHistory:))]
+        fn export_history(&self, _sender: Option<&AnyObject>) {
+            self.ask_to_export();
+        }
+
+        #[unsafe(method(importHistory:))]
+        fn import_history(&self, _sender: Option<&AnyObject>) {
+            self.ask_to_import();
+        }
+
         #[unsafe(method(clearHistory:))]
         fn clear_history(&self, _sender: Option<&AnyObject>) {
             self.ask_to_clear();
@@ -704,6 +714,9 @@ impl App {
             Some(("Show or Hide History", sel!(toggleHistory:), "")),
             None,
             Some(("Preferences…", sel!(openPreferences:), ",")),
+            None,
+            Some(("Export History…", sel!(exportHistory:), "")),
+            Some(("Import History…", sel!(importHistory:), "")),
             None,
             Some(("Quit Pastey", sel!(terminate:), "q")),
         ]);
@@ -1134,12 +1147,65 @@ impl App {
 
     /// Shows an alert in front of everything, then gives the focus back.
     fn run_alert(&self, alert: &NSAlert) -> NSModalResponse {
-        let app = NSApplication::sharedApplication(self.mtm());
-        #[allow(deprecated)] // its replacement needs macOS 14
-        app.activateIgnoringOtherApps(true);
+        self.come_to_front();
         let answer = alert.runModal();
         self.give_focus_back();
         answer
+    }
+
+    fn come_to_front(&self) {
+        self.hide();
+        #[allow(deprecated)] // its replacement needs macOS 14
+        NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
+    }
+
+    fn tell(&self, title: &str, details: &str) {
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(&NSString::from_str(title));
+        alert.setInformativeText(&NSString::from_str(details));
+        self.run_alert(&alert);
+    }
+
+    pub fn ask_to_export(&self) {
+        self.come_to_front();
+        let panel = NSSavePanel::savePanel(self.mtm());
+        panel.setNameFieldStringValue(ns_string!("Clipboard History.pastey"));
+        panel.setMessage(Some(ns_string!(
+            "The file is not encrypted and holds everything you copied."
+        )));
+        let file = if panel.runModal() == NSModalResponseOK {
+            panel.URL()
+        } else {
+            None
+        };
+        self.give_focus_back();
+        if let Some(path) = file.and_then(|url| url.path())
+            && let Err(error) = self.export(Path::new(&path.to_string()))
+        {
+            self.tell("Could not export the history", &error.to_string());
+        }
+    }
+
+    pub fn ask_to_import(&self) {
+        self.come_to_front();
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setMessage(Some(ns_string!("Choose a file exported by Pastey.")));
+        let file = if panel.runModal() == NSModalResponseOK {
+            panel.URL()
+        } else {
+            None
+        };
+        self.give_focus_back();
+        let Some(path) = file.and_then(|url| url.path()) else {
+            return;
+        };
+        match self.import(Path::new(&path.to_string())) {
+            Ok(added) => self.tell(
+                &format!("{added} clips added"),
+                "Clips you already had, or beyond the limits in Preferences, are left out.",
+            ),
+            Err(error) => self.tell("Could not import the file", &error.to_string()),
+        }
     }
 
     /// Lets the previous app become active again, unless Preferences is open.
