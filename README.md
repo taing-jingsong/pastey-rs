@@ -28,8 +28,27 @@ its history.
 
 ## Install
 
-Needs macOS 13 or later. There is no download yet, so build it with [Rust](https://rustup.rs) 1.89 or
-later and the Xcode Command Line Tools (`xcode-select --install`):
+Needs macOS 13 or later, on Apple silicon or Intel.
+
+1. Download the `.dmg` from the
+   [latest release](https://github.com/taing-jingsong/pastey-rs/releases/latest), open it, and drag
+   **Pastey** to Applications.
+2. Open Pastey. macOS says it cannot verify the app, because it is not notarized: that needs a paid
+   Apple developer account. Click **Done**.
+3. Go to System Settings > Privacy & Security, scroll down, and click **Open Anyway**.
+
+Pastey then appears in the menu bar. Press ⌘⇧V to open it.
+
+GitHub builds each release from the public code. To check that a download is that build, run
+`gh attestation verify Pastey-<version>.dmg --repo taing-jingsong/pastey-rs`.
+
+**After an update**, auto-paste needs its permission again: remove Pastey from System Settings >
+Privacy & Security > Accessibility, and add it back.
+
+### Build it yourself
+
+With [Rust](https://rustup.rs) 1.89 or later and the Xcode Command Line Tools
+(`xcode-select --install`):
 
 ```sh
 git clone https://github.com/taing-jingsong/pastey-rs.git
@@ -81,7 +100,7 @@ defaults delete com.pastey.app
 
 - Auto-paste presses the physical V key, so it does not work on layouts such as Dvorak.
 - Files are saved as links, so a file cannot be pasted after it is moved or deleted.
-- Only tested on Apple silicon so far.
+- Not tried on a real Intel Mac yet.
 
 ## Contributing
 

@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # make the draft release
+  id-token: write # sign the attestation
+  attestations: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag matches the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: scripts/bundle-macos.sh --dmg
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: target/Pastey-*.dmg
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "See the [changelog](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/CHANGELOG.md) and [how to install](https://github.com/$GITHUB_REPOSITORY#install)."
+            echo
+            echo "SHA-256: \`$(shasum -a 256 target/Pastey-*.dmg | cut -d' ' -f1)\`"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" target/Pastey-*.dmg --draft --verify-tag \
+            --title "Pastey ${GITHUB_REF_NAME#v}" --notes-file notes.md

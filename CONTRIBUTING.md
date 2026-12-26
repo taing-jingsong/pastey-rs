@@ -28,6 +28,11 @@ The tests never show a window or touch your clipboard. To see what a change look
 Without an Apple Development certificate the app is signed ad hoc. It works, but macOS forgets the
 Accessibility permission on every build.
 
+## Release
+
+Set the version in `Cargo.toml`, describe the changes in `CHANGELOG.md`, and push a tag such as
+`v2.0.1`. GitHub builds the download and makes a draft release. Try it, then publish the draft.
+
 ## Where things are
 
 | File | What it does |
