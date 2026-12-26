@@ -4,6 +4,9 @@ version = "2.0.0"
 edition = "2024"
 license = "MIT"
 description = "A private clipboard manager for macOS"
+repository = "https://github.com/taing-jingsong/pastey-rs"
+rust-version = "1.89"
+publish = false
 
 [dependencies]
 objc2 = "0.6.5"

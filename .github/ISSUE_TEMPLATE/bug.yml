@@ -1,0 +1,21 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+      description: Please leave out private clipboard contents.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to see it
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Versions
+      placeholder: Pastey 2.0.0 (Preferences > About), macOS 26.5, Apple silicon
+    validations:
+      required: true

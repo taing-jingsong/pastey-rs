@@ -15,7 +15,7 @@ use crate::system;
 
 const WIDTH: f64 = 580.0;
 const LAUNCH_AT_LOGIN: &str = "launchAtLogin";
-const REPOSITORY: &str = "https://github.com/TaingJingSong/pastey";
+const REPOSITORY: &str = "https://github.com/taing-jingsong/pastey-rs";
 
 /// Key, unit, smallest and largest value.
 const NUMBERS: [(&str, &str, u32, u32); 4] = [
