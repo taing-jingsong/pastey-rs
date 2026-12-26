@@ -5,6 +5,7 @@ Replaces the React Native version (1.x). Needs macOS 13 or later.
 
 ```sh
 scripts/bundle-macos.sh --run    # build, sign and start "Pastey Dev"
+scripts/bundle-macos.sh --release  # the real app, in target/macos-release/
 cargo test                       # never shows a window or touches your clipboard
 cargo clippy --all-targets -- -D warnings
 ```

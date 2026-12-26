@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Build Pastey, wrap it in a signed app bundle, and optionally launch it.
 #
-# Usage:  scripts/bundle-macos.sh [--run]
+# Usage:  scripts/bundle-macos.sh [--run | --release]
+#   --run      also start it
+#   --release  the real app, optimised, in target/macos-release/
 # Env:    PASTEY_SIGN_IDENTITY  signing identity (default: first Apple Development certificate)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Not the ID of the installed 1.x app, so both can run side by side until the switch.
-ID=com.pastey.app.dev
-APP="target/macos/Pastey Dev.app"
+# "Pastey Dev" has its own ID, so it can run next to the installed app. settings.rs checks the ID.
+NAME="Pastey Dev" ID=com.pastey.app.dev FOLDER=target/macos PROFILE=dev BIN=target/debug/pastey
+if [[ "${1:-}" == "--release" ]]; then
+    NAME=Pastey ID=com.pastey.app FOLDER=target/macos-release PROFILE=release BIN=target/release/pastey
+fi
+APP="$FOLDER/$NAME.app"
 VERSION=$(sed -n 's/^version = "\([0-9.]*\).*/\1/p' Cargo.toml | head -1)
 
-cargo build --bin pastey
+cargo build --bin pastey --profile $PROFILE
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # A new file, not an overwrite: macOS caches signatures per file.
 rm -f "$APP/Contents/MacOS/pastey"
-cp target/debug/pastey "$APP/Contents/MacOS/pastey"
+cp $BIN "$APP/Contents/MacOS/pastey"
 cp assets/Pastey.icns "$APP/Contents/Resources/Pastey.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -24,7 +29,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>         <string>$ID</string>
-    <key>CFBundleName</key>               <string>Pastey Dev</string>
+    <key>CFBundleName</key>               <string>$NAME</string>
     <key>CFBundleExecutable</key>         <string>pastey</string>
     <key>CFBundleIconFile</key>           <string>Pastey</string>
     <key>CFBundlePackageType</key>        <string>APPL</string>

@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "pastey"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
